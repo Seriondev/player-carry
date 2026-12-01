@@ -1,0 +1,332 @@
+name: Build CarryPlayer
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Generate plugin project
+        run: |
+          mkdir -p src/main/java/dev/vizko/carry src/main/resources
+
+          cat > pom.xml <<'EOF'
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>dev.vizko</groupId>
+            <artifactId>CarryPlayer</artifactId>
+            <version>1.0.0</version>
+            <packaging>jar</packaging>
+
+            <properties>
+              <maven.compiler.release>21</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+
+            <repositories>
+              <repository>
+                <id>papermc</id>
+                <url>https://repo.papermc.io/repository/maven-public/</url>
+                <snapshots><enabled>true</enabled></snapshots>
+              </repository>
+            </repositories>
+
+            <dependencies>
+              <dependency>
+                <groupId>io.papermc.paper</groupId>
+                <artifactId>paper-api</artifactId>
+                <version>1.21.4-R0.1-SNAPSHOT</version>
+                <scope>provided</scope>
+              </dependency>
+            </dependencies>
+
+            <build>
+              <finalName>CarryPlayer-${project.version}</finalName>
+            </build>
+          </project>
+          EOF
+
+          cat > src/main/resources/plugin.yml <<'EOF'
+          name: CarryPlayer
+          version: 1.0.0
+          main: dev.vizko.carry.CarryPlugin
+          api-version: "1.21"
+          author: Vizko
+          description: Shift + klik kanan player untuk mengangkatnya, shift + klik kanan blok untuk meletakkan.
+          EOF
+
+          cat > src/main/java/dev/vizko/carry/CarryPlugin.java <<'EOF'
+          package dev.vizko.carry;
+
+          import net.kyori.adventure.text.Component;
+          import org.bukkit.Event;
+          import org.bukkit.Location;
+          import org.bukkit.block.Block;
+          import org.bukkit.block.BlockFace;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.entity.EntityDismountEvent;
+          import org.bukkit.event.entity.PlayerDeathEvent;
+          import org.bukkit.event.player.PlayerInteractEntityEvent;
+          import org.bukkit.event.player.PlayerInteractEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.event.player.PlayerToggleSneakEvent;
+          import org.bukkit.inventory.EquipmentSlot;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.potion.PotionEffect;
+          import org.bukkit.potion.PotionEffectType;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.UUID;
+
+          public final class CarryPlugin extends JavaPlugin implements Listener {
+
+              // Slowness I (amplifier 0) = sekitar -15% kecepatan, tidak terlalu lambat
+              private static final int SLOW_DURATION_TICKS = 40;
+
+              // Spam shift untuk turun sendiri: jumlah tekanan dalam jendela waktu
+              private static final int SPAM_SNEAK_COUNT = 3;
+              private static final long SPAM_WINDOW_MS = 1500L;
+
+              // carrier -> carried
+              private final Map<UUID, UUID> carrierToCarried = new HashMap<>();
+              // carried yang sedang dilepas secara sah
+              private final Set<UUID> releasing = new HashSet<>();
+              // carried -> riwayat waktu tekan shift
+              private final Map<UUID, ArrayList<Long>> sneakHistory = new HashMap<>();
+
+              @Override
+              public void onEnable() {
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getServer().getScheduler().runTaskTimer(this, this::tick, 20L, 20L);
+              }
+
+              @Override
+              public void onDisable() {
+                  for (UUID carrierId : new ArrayList<>(carrierToCarried.keySet())) {
+                      Player carrier = getServer().getPlayer(carrierId);
+                      if (carrier != null) {
+                          release(carrier, null);
+                      }
+                  }
+                  carrierToCarried.clear();
+                  sneakHistory.clear();
+              }
+
+              @EventHandler(priority = EventPriority.HIGH)
+              public void onPlayerInteractEntity(PlayerInteractEntityEvent event) {
+                  if (event.getHand() != EquipmentSlot.HAND) return;
+                  if (!(event.getRightClicked() instanceof Player target)) return;
+
+                  Player carrier = event.getPlayer();
+                  if (!carrier.isSneaking()) return;
+
+                  event.setCancelled(true);
+
+                  if (target.getUniqueId().equals(carrier.getUniqueId())) return;
+
+                  if (carrierToCarried.containsKey(carrier.getUniqueId())) {
+                      carrier.sendActionBar(Component.text("Kamu sedang mengangkat seseorang"));
+                      return;
+                  }
+                  if (carrierToCarried.containsKey(target.getUniqueId())
+                          || carrierToCarried.containsValue(target.getUniqueId())) {
+                      carrier.sendActionBar(Component.text("Player itu sedang terlibat angkat-mengangkat"));
+                      return;
+                  }
+                  if (carrier.getVehicle() != null || target.getVehicle() != null) return;
+
+                  if (!carrier.addPassenger(target)) return;
+
+                  sneakHistory.remove(target.getUniqueId());
+                  carrierToCarried.put(carrier.getUniqueId(), target.getUniqueId());
+                  applySlowness(carrier);
+                  carrier.sendActionBar(Component.text("Mengangkat " + target.getName()
+                          + " (shift + klik kanan blok untuk meletakkan)"));
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onPlayerInteract(PlayerInteractEvent event) {
+                  if (event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+                  if (event.getHand() != EquipmentSlot.HAND) return;
+
+                  Player carrier = event.getPlayer();
+                  if (!carrier.isSneaking()) return;
+                  if (!carrierToCarried.containsKey(carrier.getUniqueId())) return;
+
+                  Block clicked = event.getClickedBlock();
+                  if (clicked == null) return;
+
+                  event.setUseInteractedBlock(Event.Result.DENY);
+                  event.setUseItemInHand(Event.Result.DENY);
+
+                  BlockFace face = event.getBlockFace();
+                  Location drop = clicked.getRelative(face).getLocation().add(0.5, 0, 0.5);
+                  drop.setYaw(carrier.getLocation().getYaw());
+                  drop.setPitch(0);
+
+                  release(carrier, drop);
+                  carrier.sendActionBar(Component.text("Player diletakkan"));
+              }
+
+              // Spam shift dari sisi carried untuk turun sendiri
+              @EventHandler
+              public void onToggleSneak(PlayerToggleSneakEvent event) {
+                  if (!event.isSneaking()) return;
+
+                  Player carried = event.getPlayer();
+                  UUID carriedId = carried.getUniqueId();
+
+                  UUID carrierId = null;
+                  for (Map.Entry<UUID, UUID> entry : carrierToCarried.entrySet()) {
+                      if (entry.getValue().equals(carriedId)) {
+                          carrierId = entry.getKey();
+                          break;
+                      }
+                  }
+                  if (carrierId == null) return;
+
+                  long now = System.currentTimeMillis();
+                  ArrayList<Long> history = sneakHistory.computeIfAbsent(carriedId, k -> new ArrayList<>());
+                  history.add(now);
+                  history.removeIf(t -> now - t > SPAM_WINDOW_MS);
+
+                  if (history.size() >= SPAM_SNEAK_COUNT) {
+                      sneakHistory.remove(carriedId);
+                      Player carrier = getServer().getPlayer(carrierId);
+                      if (carrier != null) {
+                          release(carrier, null);
+                          carrier.sendActionBar(Component.text(carried.getName() + " turun sendiri"));
+                      }
+                      carried.sendActionBar(Component.text("Kamu turun dari angkatan"));
+                  }
+              }
+
+              @EventHandler
+              public void onDismount(EntityDismountEvent event) {
+                  if (!(event.getEntity() instanceof Player carried)) return;
+                  if (!(event.getDismounted() instanceof Player carrier)) return;
+                  if (releasing.contains(carried.getUniqueId())) return;
+
+                  UUID expected = carrierToCarried.get(carrier.getUniqueId());
+                  if (carried.getUniqueId().equals(expected)) {
+                      event.setCancelled(true);
+                  }
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent event) {
+                  sneakHistory.remove(event.getPlayer().getUniqueId());
+                  handleRemoved(event.getPlayer());
+              }
+
+              @EventHandler
+              public void onDeath(PlayerDeathEvent event) {
+                  sneakHistory.remove(event.getEntity().getUniqueId());
+                  handleRemoved(event.getEntity());
+              }
+
+              private void tick() {
+                  for (UUID carrierId : new ArrayList<>(carrierToCarried.keySet())) {
+                      UUID carriedId = carrierToCarried.get(carrierId);
+                      Player carrier = getServer().getPlayer(carrierId);
+                      if (carrier == null) {
+                          carrierToCarried.remove(carrierId);
+                          continue;
+                      }
+                      Player carried = carriedId == null ? null : getServer().getPlayer(carriedId);
+                      if (carried == null || !carrier.getPassengers().contains(carried)) {
+                          release(carrier, null);
+                          continue;
+                      }
+                      applySlowness(carrier);
+                  }
+              }
+
+              private void release(Player carrier, Location dest) {
+                  UUID carriedId = carrierToCarried.remove(carrier.getUniqueId());
+                  carrier.removePotionEffect(PotionEffectType.SLOWNESS);
+                  if (carriedId == null) return;
+
+                  Player carried = getServer().getPlayer(carriedId);
+                  if (carried == null) return;
+
+                  releasing.add(carriedId);
+                  try {
+                      carrier.removePassenger(carried);
+                  } finally {
+                      releasing.remove(carriedId);
+                  }
+
+                  if (dest != null) {
+                      getServer().getScheduler().runTask(this, () -> {
+                          if (carried.isOnline() && !carried.isDead()) {
+                              carried.teleport(dest);
+                          }
+                      });
+                  }
+              }
+
+              private void handleRemoved(Player p) {
+                  UUID id = p.getUniqueId();
+
+                  if (carrierToCarried.containsKey(id)) {
+                      release(p, null);
+                      return;
+                  }
+
+                  UUID foundCarrier = null;
+                  for (Map.Entry<UUID, UUID> entry : carrierToCarried.entrySet()) {
+                      if (entry.getValue().equals(id)) {
+                          foundCarrier = entry.getKey();
+                          break;
+                      }
+                  }
+                  if (foundCarrier != null) {
+                      Player carrier = getServer().getPlayer(foundCarrier);
+                      if (carrier != null) {
+                          release(carrier, null);
+                      } else {
+                          carrierToCarried.remove(foundCarrier);
+                      }
+                  }
+              }
+
+              private void applySlowness(Player player) {
+                  player.addPotionEffect(new PotionEffect(
+                          PotionEffectType.SLOWNESS, SLOW_DURATION_TICKS, 0, false, false, true));
+              }
+          }
+          EOF
+
+      - name: Build with Maven
+        run: mvn -B clean package
+
+      - name: Upload plugin jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarryPlayer
+          path: target/CarryPlayer-*.jar
